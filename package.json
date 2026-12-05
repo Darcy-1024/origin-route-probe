@@ -1,0 +1,22 @@
+{
+  "name": "origin-route-probe",
+  "version": "0.1.0",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    "types": "./dist/lib/index.d.ts",
+    "default": "./dist/lib/index.js"
+  },
+  "files": ["dist/lib"],
+  "scripts": {
+    "dev": "vite --configLoader native",
+    "build": "vite build --configLoader native && tsc -p tsconfig.lib.json",
+    "preview": "vite preview --configLoader native",
+    "check": "tsc --noEmit",
+    "test": "node --test src/origin-route-probe.test.ts"
+  },
+  "devDependencies": {
+    "typescript": "~5.9.3",
+    "vite": "^7.0.0"
+  }
+}
