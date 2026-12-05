@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>origin-route-probe — Multi-CDN Route Prober Demo</title>
+  </head>
+  <body>
+    <main class="shell">
+      <header class="hero">
+        <div class="hero-top">
+          <span class="eyebrow">ZERO-DEPENDENCY TYPESCRIPT</span>
+          <a class="repo-link" href="https://github.com/Darcy-1024/origin-route-probe" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
+        </div>
+        <h1>origin-route-probe</h1>
+        <p class="subtitle">
+          Multi-CDN intelligent route prober with 32 KB stream timing, SHA-256 integrity verification, 20% hysteresis switching, and auto/manual persistence.
+        </p>
+      </header>
+
+      <section class="grid">
+        <div class="card">
+          <div class="card-head">
+            <h2>Simulated Origins</h2>
+            <button id="run-probe" class="btn-primary" type="button">Run Probe</button>
+          </div>
+          <p class="hint">
+            Adjust simulated latency or inject transport faults. A mirror wins only when it finishes at least <strong>20% faster</strong> than the default origin (<code>≤ 0.8×</code>) and passes SHA-256 verification.
+          </p>
+          <div id="origins-list" class="origins-list"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>Router State &amp; Control</h2>
+            <span id="status-pill" class="pill">ready</span>
+          </div>
+
+          <div class="mode-bar" role="group" aria-label="Route selection mode">
+            <button class="mode-btn" data-select="auto" type="button">Auto</button>
+            <button class="mode-btn" data-select="cloudflare" type="button">Cloudflare</button>
+            <button class="mode-btn" data-select="edgeone" type="button">EdgeOne</button>
+            <button class="mode-btn" data-select="fastly" type="button">Fastly</button>
+          </div>
+
+          <dl class="metrics">
+            <div>
+              <dt>Active Origin</dt>
+              <dd id="active-source" class="mono accent">—</dd>
+            </div>
+            <div>
+              <dt>Mode</dt>
+              <dd id="active-mode" class="mono">—</dd>
+            </div>
+            <div>
+              <dt>Auto Recommendation</dt>
+              <dd id="auto-source" class="mono">—</dd>
+            </div>
+            <div>
+              <dt>Measured</dt>
+              <dd id="measured-flag" class="mono">—</dd>
+            </div>
+          </dl>
+
+          <div class="resolved-box">
+            <span class="label">Resolved Href</span>
+            <code id="resolved-href">https://primary.cdn.example/</code>
+          </div>
+
+          <div class="log-box">
+            <span class="label">Last Probe Round &amp; Persisted Snapshot</span>
+            <pre id="state-json"></pre>
+          </div>
+        </div>
+      </section>
+    </main>
+    <script type="module" src="/src/demo/main.ts"></script>
+  </body>
+</html>
