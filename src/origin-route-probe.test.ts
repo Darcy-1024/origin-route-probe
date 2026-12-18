@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { test } from 'node:test';
-import { chooseOrigin, createOriginRouteProber, originHref, OriginRouteProber, resolveOriginHref, usesManagedOrigin } from './index.ts';
-import type { OriginRouteConfig, OriginRouteDependencies } from './index.ts';
+import { chooseOrigin, createOriginRouteProber, originHref, OriginRouteProber, resolveOriginHref, switchOriginUrl, usesManagedOrigin } from './index.ts';
+import type { OriginProbeDiagnostics, OriginProbeStatus, OriginRouteConfig, OriginRouteDependencies } from './index.ts';
 
 const origins = { primary: 'https://primary.example.test', mirror: 'https://mirror.example.test' };
 type Source = keyof typeof origins;
@@ -240,4 +240,229 @@ test('deferred mount waits for probeOnce and respects a custom external URL', as
   assert.equal(resolveOriginHref(origins, 'https://primary.example.test/', 'mirror'), 'https://mirror.example.test/');
   assert.equal(resolveOriginHref(origins, 'https://custom.example.test/path', 'mirror'), 'https://custom.example.test/path');
   unmount();
+});
+
+test('originHref preserves deep paths, encoded queries and hashes without accepting a different origin', () => {
+  const root = `${origins.mirror}/`;
+  const path = '/posts/hello?next=%2Fdocs%3Fa%3D1&q=a+b&tag=x&tag=y#section%202';
+  assert.equal(originHref(origins, 'mirror', path), origins.mirror + path);
+  assert.equal(originHref(origins, 'mirror', 'posts/hello'), root + 'posts/hello');
+  assert.equal(originHref(origins, 'mirror', '?tab=1#a'), root + '?tab=1#a');
+  assert.equal(originHref(origins, 'mirror', '#sec'), root + '#sec');
+  assert.equal(originHref(origins, 'mirror', origins.mirror + path), origins.mirror + path);
+  for (const value of [undefined, '', '  ', '//evil.test', '//mirror.example.test/path', '/\\evil.test', '/\t/evil.test', 'https://evil.test/path', 'javascript:alert(1)']) {
+    assert.equal(originHref(origins, 'mirror', value), root);
+  }
+  assert.equal(originHref({ mirror: origins.mirror + '///' }, 'mirror'), root);
+});
+
+test('resolveOriginHref preserves managed paths by default and supports root-only and fallback options', () => {
+  const path = '/docs?a=%2B%20&b=x+y#h%20i';
+  const root = `${origins.mirror}/`;
+  assert.equal(resolveOriginHref(origins, origins.primary + path, 'mirror'), origins.mirror + path);
+  assert.equal(resolveOriginHref(origins, '/docs?a=1#h', 'mirror'), root + 'docs?a=1#h');
+  assert.equal(resolveOriginHref(origins, '?tab=1#a', 'mirror'), root + '?tab=1#a');
+  assert.equal(resolveOriginHref(origins, '#sec', 'mirror'), root + '#sec');
+  assert.equal(resolveOriginHref(origins, origins.primary + '//docs?x=1#h', 'mirror'), origins.mirror + '//docs?x=1#h');
+  for (const value of [origins.primary + path, path, '?a=1', '#h']) {
+    assert.equal(resolveOriginHref(origins, value, 'mirror', { preservePath: false }), root);
+  }
+  for (const value of [undefined, '', '   ', 'not a URL', 'https://', '//evil.test', '/\\evil.test']) {
+    assert.equal(resolveOriginHref(origins, value, 'mirror'), root);
+    assert.equal(resolveOriginHref(origins, value, 'mirror', { fallbackPath: '/fallback?a=1#h' }), root + 'fallback?a=1#h');
+  }
+  assert.equal(resolveOriginHref(origins, undefined, 'mirror', { fallbackPath: '//evil.test' }), root);
+  assert.equal(resolveOriginHref(origins, 'blob:' + origins.primary + '/abc', 'mirror', { fallbackPath: '/fallback' }), root + 'fallback');
+  assert.equal(resolveOriginHref(origins, '  https://evil.test' + path + '  ', 'mirror', { preservePath: false }), 'https://evil.test' + path);
+});
+
+test('switchOriginUrl handles URL, LocationLike, relative references and managed-only switching', () => {
+  const path = '/docs?a=%2F%3F&b=x+y#h%20i';
+  const expected = origins.mirror + path;
+  const absolute = origins.primary + path;
+  assert.equal(switchOriginUrl(absolute, origins, 'mirror'), expected);
+  assert.equal(switchOriginUrl(new URL(absolute), origins, 'mirror', { onlyManaged: true }), expected);
+  assert.equal(switchOriginUrl({ href: absolute }, origins, 'mirror'), expected);
+  assert.equal(switchOriginUrl({ pathname: '/docs', search: '?a=%2F%3F&b=x+y', hash: '#h%20i' }, origins, 'mirror'), expected);
+  assert.equal(switchOriginUrl('/docs?a=1#h', origins, 'mirror'), origins.mirror + '/docs?a=1#h');
+  assert.equal(switchOriginUrl('?a=1#h', origins, 'mirror'), origins.mirror + '/?a=1#h');
+  assert.equal(switchOriginUrl({ hash: '#h' }, origins, 'mirror'), origins.mirror + '/#h');
+  const external = 'https://custom.example.test' + path;
+  assert.equal(switchOriginUrl(external, origins, 'mirror'), expected);
+  assert.equal(switchOriginUrl(external, origins, 'mirror', { onlyManaged: true }), external);
+  assert.equal(switchOriginUrl({ href: external }, origins, 'mirror', { onlyManaged: true }), external);
+  for (const value of ['//evil.test', '/\\evil.test', '', 'not a URL', {}]) {
+    assert.equal(switchOriginUrl(value, origins, 'mirror', { fallbackPath: '/fallback#h' }), origins.mirror + '/fallback#h');
+  }
+});
+
+test('diagnostics emit idle, pending, individual settlements and completed results with defensive snapshots', async () => {
+  let now = 100;
+  const resolvers = new Map<string, (value: Response) => void>();
+  const { router, stored } = fixture(url => new Promise(resolve => resolvers.set(new URL(String(url)).origin, resolve)), { timeoutMs: 1000, now: () => now });
+  const events: OriginProbeDiagnostics<Source>[] = [];
+  const unsubscribe = router.subscribeDiagnostics(diagnostics => events.push(diagnostics));
+  const unmount = router.mount(() => {}, { autoProbe: false });
+  assert.equal(events[0].round, 0);
+  assert.equal(events[0].outcomes.primary.status, 'idle');
+  assert.equal(events[0].timeoutMs, 1000);
+  assert.equal(events[0].switchThreshold, 0.8);
+  const round = router.retest();
+  assert.equal(router.diagnostics.round, 1);
+  assert.equal(router.diagnostics.inFlight, true);
+  assert.equal(router.diagnostics.startedAt, 100);
+  assert.equal(router.diagnostics.outcomes.primary.status, 'pending');
+  assert.equal(router.diagnostics.outcomes.mirror.status, 'pending');
+  now = 115;
+  resolvers.get(origins.mirror)!(response());
+  await wait();
+  assert.equal(router.diagnostics.outcomes.mirror.status, 'ok');
+  assert.equal(router.diagnostics.outcomes.mirror.elapsed, 15);
+  assert.equal(router.diagnostics.outcomes.primary.status, 'pending');
+  now = 160;
+  resolvers.get(origins.primary)!(response());
+  await round;
+  const done = router.getDiagnostics();
+  assert.equal(done.inFlight, false);
+  assert.equal(done.cancelled, false);
+  assert.equal(done.completedAt, 160);
+  assert.equal(done.durationMs, 60);
+  assert.equal(done.activeSource, 'mirror');
+  assert.equal(done.recommendedSource, 'mirror');
+  assert.equal(done.measured, true);
+  assert.deepEqual(done.results, [{ source: 'primary', elapsed: 60 }, { source: 'mirror', elapsed: 15 }]);
+  assert.equal(done.outcomes.primary.bytesReceived, config.probeBytes);
+  assert.equal(done.outcomes.primary.httpStatus, 200);
+  assert.equal(done.outcomes.primary.origin, origins.primary);
+  assert.ok(events.some(event => event.inFlight && event.outcomes.primary.status === 'pending' && event.outcomes.mirror.status === 'ok'));
+  assert.deepEqual(events.at(-1), done);
+  done.results[0].elapsed = 999;
+  done.outcomes.primary.status = 'idle';
+  assert.equal(router.diagnostics.results[0].elapsed, 60);
+  assert.equal(router.diagnostics.outcomes.primary.status, 'ok');
+  router.select('primary');
+  assert.equal(events.at(-1)?.mode, 'manual');
+  assert.equal(events.at(-1)?.activeSource, 'primary');
+  assert.equal(events.at(-1)?.recommendedSource, 'mirror');
+  assert.deepEqual(JSON.parse(stored.get(config.storageKey)!), router.snapshot);
+  unsubscribe();
+  unsubscribe();
+  const count = events.length;
+  router.select('auto');
+  assert.equal(events.length, count);
+  assert.equal(router.diagnostics.mode, 'auto');
+  assert.equal(router.diagnostics.activeSource, 'mirror');
+  unmount();
+});
+
+test('diagnostics classify transport and verification failures precisely', async () => {
+  const cases: { status: OriginProbeStatus; fetcher: typeof fetch; httpStatus?: number; bytesReceived?: number }[] = [
+    { status: 'http-error', fetcher: async () => response(bytes, 503), httpStatus: 503 },
+    { status: 'invalid-mime', fetcher: async () => response(bytes, 200, { 'content-type': 'text/html' }) },
+    { status: 'invalid-encoding', fetcher: async () => response(bytes, 200, { 'content-encoding': 'gzip' }) },
+    { status: 'size-mismatch', fetcher: async () => response(bytes.slice(1)), bytesReceived: config.probeBytes - 1 },
+    { status: 'size-mismatch', fetcher: async () => response(new Uint8Array(config.probeBytes + 1)), bytesReceived: config.probeBytes + 1 },
+    { status: 'size-mismatch', fetcher: async () => response(bytes, 200, { 'content-length': '1' }), bytesReceived: 0 },
+    { status: 'hash-mismatch', fetcher: async () => response(new Uint8Array(config.probeBytes)), bytesReceived: config.probeBytes },
+    { status: 'network-error', fetcher: async () => { throw new Error('offline'); } },
+    { status: 'aborted', fetcher: async () => { throw new DOMException('Aborted', 'AbortError'); } },
+    { status: 'timeout', fetcher: hanging },
+  ];
+  for (const item of cases) {
+    const { router } = fixture(item.fetcher);
+    const unmount = router.mount(() => {}, { autoProbe: false });
+    await router.retest();
+    for (const outcome of Object.values(router.diagnostics.outcomes)) {
+      assert.equal(outcome.status, item.status);
+      assert.equal(outcome.ok, false);
+      assert.ok(outcome.error);
+      assert.ok(outcome.elapsed! >= 0);
+      if (item.httpStatus !== undefined) assert.equal(outcome.httpStatus, item.httpStatus);
+      if (item.bytesReceived !== undefined) assert.equal(outcome.bytesReceived, item.bytesReceived);
+    }
+    assert.equal(router.diagnostics.inFlight, false);
+    assert.equal(router.diagnostics.cancelled, false);
+    assert.equal(router.diagnostics.measured, false);
+    assert.deepEqual(router.diagnostics.results, []);
+    unmount();
+  }
+});
+
+test('cancelled and superseded diagnostic rounds ignore late transports and hashes', async () => {
+  let hold = true;
+  let resolveFetch!: (value: Response) => void;
+  let resolveHash!: (value: string) => void;
+  const { router } = fixture(async url => hold && String(url).startsWith(origins.primary) ? new Promise(resolve => { resolveFetch = resolve; }) : response(), {
+    timeoutMs: 1000,
+    digest: async () => hold ? new Promise(resolve => { resolveHash = resolve; }) : config.probeSha256,
+  });
+  const events: OriginProbeDiagnostics<Source>[] = [];
+  const unsubscribe = router.subscribeDiagnostics(value => events.push(value));
+  const unmount = router.mount(() => {}, { autoProbe: false });
+  const old = router.retest();
+  await wait();
+  assert.equal(typeof resolveHash, 'function');
+  hold = false;
+  await router.retest();
+  const cancelled = events.find(event => event.round === 1 && event.cancelled)!;
+  assert.equal(cancelled.inFlight, false);
+  assert.equal(cancelled.outcomes.primary.status, 'aborted');
+  assert.equal(cancelled.outcomes.mirror.status, 'aborted');
+  const expected = router.diagnostics;
+  const count = events.length;
+  assert.equal(expected.round, 2);
+  assert.equal(expected.cancelled, false);
+  assert.equal(expected.outcomes.primary.status, 'ok');
+  resolveFetch(response());
+  resolveHash(config.probeSha256);
+  await old;
+  await wait();
+  assert.deepEqual(router.getDiagnostics(), expected);
+  assert.equal(events.length, count);
+  hold = true;
+  const third = router.retest();
+  router.select('mirror');
+  await third;
+  assert.equal(router.diagnostics.cancelled, true);
+  assert.equal(router.diagnostics.inFlight, false);
+  assert.equal(router.diagnostics.outcomes.primary.status, 'aborted');
+  assert.equal(router.diagnostics.mode, 'manual');
+  assert.equal(router.diagnostics.activeSource, 'mirror');
+  unsubscribe();
+  unmount();
+});
+
+test('diagnostics retain a verified peer when another hash passes the deadline', async () => {
+  let resolveHash!: (hash: string) => void;
+  let hashes = 0;
+  const { router } = fixture(async () => response(), { digest: async () => ++hashes === 1 ? config.probeSha256 : new Promise(resolve => { resolveHash = resolve; }) });
+  const unmount = router.mount(() => {}, { autoProbe: false });
+  await router.retest();
+  const expected = router.diagnostics;
+  assert.equal(expected.outcomes.primary.status, 'ok');
+  assert.equal(expected.outcomes.mirror.status, 'timeout');
+  assert.equal(expected.results.length, 1);
+  resolveHash(config.probeSha256);
+  await wait();
+  assert.deepEqual(router.diagnostics, expected);
+  unmount();
+});
+
+test('diagnostics mark unfinished outcomes aborted on last unmount, retaining settled peers', async () => {
+  const { router } = fixture(async url => String(url).startsWith(origins.primary) ? response() : hanging(), { timeoutMs: 1000 });
+  const unmount = router.mount(() => {}, { autoProbe: false });
+  const events: OriginProbeDiagnostics<Source>[] = [];
+  const unsubscribe = router.subscribeDiagnostics(value => events.push(value));
+  const round = router.retest();
+  await wait();
+  unmount();
+  await round;
+  const final = events.at(-1)!;
+  assert.equal(final.cancelled, true);
+  assert.equal(final.inFlight, false);
+  assert.equal(final.outcomes.primary.status, 'ok');
+  assert.equal(final.outcomes.mirror.status, 'aborted');
+  assert.equal(final.results.length, 1);
+  assert.equal(router.snapshot.status, 'ready');
+  unsubscribe();
 });
