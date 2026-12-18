@@ -1,4 +1,5 @@
-import { createOriginRouteProber, resolveOriginHref } from '../index.ts';
+import { createOriginRouteProber, resolveOriginHref, switchOriginUrl } from '../index.ts';
+import type { OriginProbeDiagnostics } from '../index.ts';
 import './style.css';
 
 type DemoOrigin = 'cloudflare' | 'edgeone' | 'fastly';
@@ -25,10 +26,10 @@ async function sha256Hex(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
   return Array.from(new Uint8Array(buf), b => b.toString(16).padStart(2, '0')).join('');
 }
 
-const simConfig: Record<DemoOrigin, { latency: number; fault: FaultMode; status: string; ok?: boolean }> = {
-  cloudflare: { latency: 260, fault: 'ok', status: 'idle' },
-  edgeone: { latency: 140, fault: 'ok', status: 'idle' },
-  fastly: { latency: 310, fault: 'ok', status: 'idle' },
+const simConfig: Record<DemoOrigin, { latency: number; fault: FaultMode }> = {
+  cloudflare: { latency: 260, fault: 'ok' },
+  edgeone: { latency: 140, fault: 'ok' },
+  fastly: { latency: 310, fault: 'ok' },
 };
 
 function sleep(ms: number, signal?: AbortSignal | null): Promise<void> {
@@ -49,45 +50,27 @@ async function init() {
     const key = (Object.keys(ORIGINS) as DemoOrigin[]).find(k => url.startsWith(ORIGINS[k]));
     if (!key) throw new Error('Unknown origin');
 
-    const cfg = simConfig[key];
-    simConfig[key].status = 'probing…';
-    simConfig[key].ok = undefined;
-    renderOrigins();
+    const cfg = { ...simConfig[key] };
 
     if (cfg.fault === 'timeout') {
       await sleep(1500, init?.signal);
-      simConfig[key].status = 'timed out';
-      simConfig[key].ok = false;
-      renderOrigins();
       throw new Error('Timeout');
     }
 
     await sleep(cfg.latency, init?.signal);
 
     if (cfg.fault === 'http-500') {
-      simConfig[key].status = 'rejected (HTTP 500)';
-      simConfig[key].ok = false;
-      renderOrigins();
       return new Response(PROBE_BODY, { status: 500, headers: { 'content-type': 'application/octet-stream' } });
     }
     if (cfg.fault === 'gzip') {
-      simConfig[key].status = 'rejected (gzip)';
-      simConfig[key].ok = false;
-      renderOrigins();
       return new Response(PROBE_BODY, { status: 200, headers: { 'content-type': 'application/octet-stream', 'content-encoding': 'gzip' } });
     }
     if (cfg.fault === 'bad-hash') {
       const corrupted = PROBE_BODY.slice();
       corrupted[0] ^= 0xff;
-      simConfig[key].status = 'rejected (SHA-256 mismatch)';
-      simConfig[key].ok = false;
-      renderOrigins();
       return new Response(corrupted, { status: 200, headers: { 'content-type': 'application/octet-stream' } });
     }
 
-    simConfig[key].status = `${cfg.latency} ms · SHA-256 ✓`;
-    simConfig[key].ok = true;
-    renderOrigins();
     return new Response(PROBE_BODY.slice(), { status: 200, headers: { 'content-type': 'application/octet-stream' } });
   };
 
@@ -114,27 +97,28 @@ async function init() {
   const autoSource = document.getElementById('auto-source')!;
   const measuredFlag = document.getElementById('measured-flag')!;
   const resolvedHref = document.getElementById('resolved-href')!;
-  const stateJson = document.getElementById('state-json')!;
+  const diagnosticsJson = document.getElementById('diagnostics-json')!;
+  const sourceUrl = document.getElementById('source-url') as HTMLInputElement;
+  const switchedUrl = document.getElementById('switched-url')!;
+  const configuredHref = document.getElementById('configured-href')!;
   const modeButtons = Array.from(document.querySelectorAll<HTMLButtonElement>('.mode-btn'));
 
-  function renderOrigins() {
-    const snap = prober.snapshot;
-    originsEl.innerHTML = '';
+  function createOriginRows() {
     for (const key of Object.keys(ORIGINS) as DemoOrigin[]) {
       const cfg = simConfig[key];
       const row = document.createElement('div');
-      row.className = `origin-row${snap.source === key ? ' winner' : ''}`;
-      const pct = cfg.ok === false ? 100 : Math.min(100, Math.round((cfg.latency / 1000) * 100));
+      row.className = 'origin-row';
+      row.dataset.origin = key;
       row.innerHTML = `
         <div class="origin-top">
           <div class="origin-name">
             <span>${LABELS[key]}</span>
             ${key === 'cloudflare' ? '<span class="tag">default</span>' : ''}
-            ${snap.source === key ? '<span class="tag">active</span>' : ''}
+            <span class="tag active-tag" hidden>active</span>
           </div>
-          <span class="origin-result ${cfg.ok === true ? 'ok' : cfg.ok === false ? 'err' : ''}">${cfg.status}</span>
+          <span class="origin-result" aria-live="polite">idle</span>
         </div>
-        <div class="bar-track"><div class="bar-fill ${cfg.ok === true ? 'ok' : cfg.ok === false ? 'err' : ''}" style="width:${pct}%"></div></div>
+        <div class="bar-track" aria-hidden="true"><div class="bar-fill"></div></div>
         <div class="origin-controls">
           <label class="slider-wrap">
             <span>Latency</span>
@@ -158,7 +142,7 @@ async function init() {
         const key = input.dataset.latency as DemoOrigin;
         simConfig[key].latency = Number(input.value);
         const label = input.nextElementSibling;
-        if (label) label.textContent = `${cfgLatency(key)}ms`;
+        if (label) label.textContent = `${simConfig[key].latency}ms`;
       });
     });
 
@@ -170,26 +154,56 @@ async function init() {
     });
   }
 
-  const cfgLatency = (key: DemoOrigin) => simConfig[key].latency;
+  function renderOrigins(diagnostics: OriginProbeDiagnostics<DemoOrigin>) {
+    for (const row of originsEl.querySelectorAll<HTMLElement>('[data-origin]')) {
+      const key = row.dataset.origin as DemoOrigin;
+      const outcome = diagnostics.outcomes[key];
+      const active = diagnostics.activeSource === key;
+      const pending = outcome.status === 'pending';
+      const failed = !outcome.ok && !pending && outcome.status !== 'idle';
+      const tone = outcome.ok ? 'ok' : failed ? 'err' : pending ? 'pending' : '';
+      const status = row.querySelector<HTMLElement>('.origin-result')!;
+      const bar = row.querySelector<HTMLElement>('.bar-fill')!;
+      row.classList.toggle('winner', active);
+      row.querySelector<HTMLElement>('.active-tag')!.hidden = !active;
+      status.className = `origin-result ${tone}`;
+      const label = outcome.ok ? 'SHA-256 ✓' : outcome.status === 'http-error' ? `HTTP ${outcome.httpStatus}` : outcome.status;
+      status.textContent = outcome.elapsed === undefined ? label : `${Math.round(outcome.elapsed)} ms · ${label}`;
+      status.title = outcome.error ?? '';
+      bar.className = `bar-fill ${tone}`;
+      bar.style.width = pending ? '' : `${Math.min(100, Math.max(0, (outcome.elapsed ?? 0) / diagnostics.timeoutMs * 100))}%`;
+    }
+  }
 
-  prober.mount(state => {
-    statusPill.textContent = state.status;
-    statusPill.className = `pill${state.status === 'pending' ? ' pending' : ''}`;
-    runBtn.disabled = state.status === 'pending';
-    activeSource.textContent = state.source;
-    activeMode.textContent = state.mode;
-    autoSource.textContent = state.automaticSource;
-    measuredFlag.textContent = String(state.measured);
-    resolvedHref.textContent = resolveOriginHref(ORIGINS, ORIGINS.cloudflare, state.source);
-    stateJson.textContent = JSON.stringify(state, null, 2);
+  function renderPreview() {
+    const source = prober.diagnostics.activeSource;
+    switchedUrl.textContent = switchOriginUrl(sourceUrl.value, ORIGINS, source);
+    configuredHref.textContent = resolveOriginHref(ORIGINS, sourceUrl.value, source);
+  }
+
+  createOriginRows();
+  prober.mount(() => {}, { autoProbe: false });
+  prober.subscribeDiagnostics(diagnostics => {
+    statusPill.textContent = diagnostics.inFlight ? 'pending' : diagnostics.cancelled ? 'cancelled' : 'ready';
+    statusPill.className = `pill${diagnostics.inFlight || diagnostics.cancelled ? ' pending' : ''}`;
+    runBtn.disabled = diagnostics.inFlight;
+    activeSource.textContent = diagnostics.activeSource;
+    activeMode.textContent = diagnostics.mode;
+    autoSource.textContent = diagnostics.recommendedSource;
+    measuredFlag.textContent = String(diagnostics.measured);
+    resolvedHref.textContent = resolveOriginHref(ORIGINS, ORIGINS.cloudflare, diagnostics.activeSource);
+    diagnosticsJson.textContent = JSON.stringify(diagnostics, null, 2);
 
     for (const btn of modeButtons) {
       const target = btn.dataset.select;
-      const isActive = (state.mode === 'auto' && target === 'auto') || (state.mode === 'manual' && target === state.source);
+      const isActive = (diagnostics.mode === 'auto' && target === 'auto') || (diagnostics.mode === 'manual' && target === diagnostics.activeSource);
       btn.classList.toggle('active', isActive);
+      btn.setAttribute('aria-pressed', String(isActive));
     }
-    renderOrigins();
-  }, { autoProbe: false });
+    renderOrigins(diagnostics);
+    renderPreview();
+  });
+  sourceUrl.addEventListener('input', renderPreview);
 
   runBtn.addEventListener('click', () => { void prober.retest(); });
   for (const btn of modeButtons) {

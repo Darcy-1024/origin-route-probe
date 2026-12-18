@@ -67,9 +67,35 @@
             <code id="resolved-href">https://primary.cdn.example/</code>
           </div>
 
+        </div>
+
+        <div class="card wide-card">
+          <div class="card-head">
+            <h2>Deep Path / Query / Hash Preservation</h2>
+          </div>
+          <label class="url-field" for="source-url">
+            <span class="label">Source URL</span>
+            <input id="source-url" type="text" spellcheck="false" value="https://cf.cdn.example/posts/hello-world?tab=comments#section-2" />
+          </label>
+          <div class="preview-grid" aria-live="polite">
+            <div class="resolved-box">
+              <span class="label">switchOriginUrl()</span>
+              <code id="switched-url"></code>
+            </div>
+            <div class="resolved-box">
+              <span class="label">resolveOriginHref()</span>
+              <code id="configured-href"></code>
+            </div>
+          </div>
+          <p class="hint">Select an active origin or edit the URL to preview the destination. Custom external URLs remain unchanged in <code>resolveOriginHref()</code>.</p>
+        </div>
+
+        <div class="card wide-card">
+          <div class="card-head">
+            <h2>Diagnostics JSON</h2>
+          </div>
           <div class="log-box">
-            <span class="label">Last Probe Round &amp; Persisted Snapshot</span>
-            <pre id="state-json"></pre>
+            <pre id="diagnostics-json"></pre>
           </div>
         </div>
       </section>
